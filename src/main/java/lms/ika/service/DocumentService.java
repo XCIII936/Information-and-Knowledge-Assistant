@@ -5,6 +5,7 @@ import lms.ika.dao.DocumentDao;
 import lms.ika.dao.DocumentMetadataDao;
 import lms.ika.model.Document;
 import lms.ika.model.DocumentMetadata;
+import lms.ika.utils.BM25;
 import lms.ika.utils.VectorUtils;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -23,6 +24,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 public class DocumentService {
@@ -41,6 +43,7 @@ public class DocumentService {
 
     private final String UPLOAD_DIR = System.getProperty("user.dir") + File.separator + "uploads" + File.separator;
     private static final int CHUNK_SIZE = 500;
+    private static final int RRF_K = 60;
 
     public Document uploadDocument(MultipartFile file, String title, String type, Long userId) throws IOException {
         // 创建上传目录
@@ -234,10 +237,7 @@ public class DocumentService {
 
     public List<Document> searchRelevantDocuments(String query, int topK) {
         try {
-            log.info("开始搜索相关文档，查询: {}", query);
-
-            double[] queryVector = vectorUtils.generateEmbedding(query);
-            log.info("查询向量生成成功，维度: {}", queryVector.length);
+            log.info("开始BM25+RRF混合检索，查询: {}", query);
 
             QueryWrapper<Document> queryWrapper = new QueryWrapper<>();
             queryWrapper.eq("status", 1);
@@ -250,45 +250,125 @@ public class DocumentService {
                 return new ArrayList<>();
             }
 
-            List<ChunkScore> chunkScores = new ArrayList<>();
+            QueryWrapper<DocumentMetadata> metadataQuery = new QueryWrapper<>();
+            List<DocumentMetadata> allMetadata = documentMetadataDao.selectList(metadataQuery);
+            Map<Long, DocumentMetadata> metadataMap = new java.util.HashMap<>();
+            for (DocumentMetadata m : allMetadata) {
+                metadataMap.put(m.getDocumentId(), m);
+            }
 
+            List<String> bm25Texts = new ArrayList<>();
             for (Document doc : documents) {
-                log.info("处理文档: {} (ID: {}, vectorId: {})", doc.getTitle(), doc.getId(), doc.getVectorId());
+                DocumentMetadata meta = metadataMap.get(doc.getId());
+                StringBuilder text = new StringBuilder();
+                text.append(doc.getTitle()).append(" ");
+                if (meta != null) {
+                    if (meta.getSubject() != null)
+                        text.append(meta.getSubject()).append(" ");
+                    if (meta.getKeywords() != null)
+                        text.append(meta.getKeywords()).append(" ");
+                    if (meta.getSummary() != null)
+                        text.append(meta.getSummary()).append(" ");
+                }
+                if (doc.getContent() != null) {
+                    text.append(doc.getContent().substring(0, Math.min(1000, doc.getContent().length())));
+                }
+                bm25Texts.add(text.toString());
+            }
 
+            BM25 bm25 = new BM25();
+            bm25.indexDocuments(bm25Texts);
+
+            double[] queryVector = vectorUtils.generateEmbedding(query);
+            log.info("查询向量生成成功，维度: {}", queryVector.length);
+
+            Map<Long, Integer> vectorRankMap = new java.util.HashMap<>();
+            Map<Long, Double> vectorScoreMap = new java.util.HashMap<>();
+            List<VectorRankEntry> vectorEntries = new ArrayList<>();
+
+            for (int i = 0; i < documents.size(); i++) {
+                Document doc = documents.get(i);
+                double maxSimilarity = 0.0;
                 if (doc.getVectorId() != null && !doc.getVectorId().isEmpty()) {
                     String[] vectorIds = doc.getVectorId().split(",");
-                    log.info("文档 {} 有 {} 个向量块", doc.getTitle(), vectorIds.length);
-
                     for (String vectorId : vectorIds) {
                         double[] chunkVector = redisService.getDocumentVector(vectorId.trim());
                         if (chunkVector != null) {
                             double similarity = vectorUtils.calculateSimilarity(queryVector, chunkVector);
-                            log.info("向量 {} 相似度: {}", vectorId, similarity);
-                            chunkScores.add(new ChunkScore(doc, similarity, vectorId));
-                        } else {
-                            log.warn("向量 {} 在Redis中不存在", vectorId);
+                            if (similarity > maxSimilarity) {
+                                maxSimilarity = similarity;
+                            }
                         }
                     }
-                } else {
-                    log.warn("文档 {} 没有向量ID", doc.getTitle());
+                }
+                if (maxSimilarity > 0) {
+                    vectorEntries.add(new VectorRankEntry(doc.getId(), maxSimilarity));
+                    vectorScoreMap.put(doc.getId(), maxSimilarity);
                 }
             }
 
-            chunkScores.sort((a, b) -> Double.compare(b.getScore(), a.getScore()));
+            vectorEntries.sort((a, b) -> Double.compare(b.getSimilarity(), a.getSimilarity()));
+            for (int i = 0; i < vectorEntries.size(); i++) {
+                vectorRankMap.put(vectorEntries.get(i).getDocId(), i + 1);
+            }
 
-            log.info("所有块相似度排序:");
-            for (int i = 0; i < chunkScores.size(); i++) {
-                log.info("  {}. {} - 相似度: {}", i + 1, chunkScores.get(i).getDocument().getTitle(),
-                        chunkScores.get(i).getScore());
+            Map<Long, Integer> bm25RankMap = new java.util.HashMap<>();
+            List<BM25RankEntry> bm25Entries = new ArrayList<>();
+
+            for (int i = 0; i < documents.size(); i++) {
+                double score = bm25.score(i, query);
+                if (score > 0) {
+                    bm25Entries.add(new BM25RankEntry(documents.get(i).getId(), score));
+                }
+            }
+
+            bm25Entries.sort((a, b) -> Double.compare(b.getBm25Score(), a.getBm25Score()));
+            for (int i = 0; i < bm25Entries.size(); i++) {
+                bm25RankMap.put(bm25Entries.get(i).getDocId(), i + 1);
+            }
+
+            Map<Long, Double> rrfScores = new java.util.HashMap<>();
+            Set<Long> allDocIds = new java.util.HashSet<>();
+            allDocIds.addAll(vectorRankMap.keySet());
+            allDocIds.addAll(bm25RankMap.keySet());
+
+            for (Long docId : allDocIds) {
+                double rrfScore = 0.0;
+                if (vectorRankMap.containsKey(docId)) {
+                    rrfScore += 1.0 / (RRF_K + vectorRankMap.get(docId));
+                }
+                if (bm25RankMap.containsKey(docId)) {
+                    rrfScore += 1.0 / (RRF_K + bm25RankMap.get(docId));
+                }
+                rrfScores.put(docId, rrfScore);
+            }
+
+            List<RRFEntry> rrfEntries = new ArrayList<>();
+            for (Map.Entry<Long, Double> entry : rrfScores.entrySet()) {
+                rrfEntries.add(new RRFEntry(entry.getKey(), entry.getValue()));
+            }
+            rrfEntries.sort((a, b) -> Double.compare(b.getRrfScore(), a.getRrfScore()));
+
+            log.info("RRF融合结果排序:");
+            for (int i = 0; i < Math.min(10, rrfEntries.size()); i++) {
+                RRFEntry e = rrfEntries.get(i);
+                Document doc = documents.stream().filter(d -> d.getId().equals(e.getDocId())).findFirst().orElse(null);
+                if (doc != null) {
+                    Integer vRank = vectorRankMap.get(e.getDocId());
+                    Integer bRank = bm25RankMap.get(e.getDocId());
+                    Double vScore = vectorScoreMap.get(e.getDocId());
+                    log.info("  {}. {} - RRF: {}, 向量排名: {}, BM25排名: {}, 向量相似度: {}",
+                            i + 1, doc.getTitle(), e.getRrfScore(),
+                            vRank != null ? vRank : "N/A",
+                            bRank != null ? bRank : "N/A",
+                            vScore != null ? vScore : 0.0);
+                }
             }
 
             List<Document> result = new ArrayList<>();
-            for (int i = 0; i < Math.min(topK, chunkScores.size()); i++) {
-                Document doc = chunkScores.get(i).getDocument();
-                if (!result.contains(doc)) {
-                    result.add(doc);
-                    log.info("添加文档到结果: {} (相似度: {})", doc.getTitle(), chunkScores.get(i).getScore());
-                }
+            for (int i = 0; i < Math.min(topK, rrfEntries.size()); i++) {
+                Long docId = rrfEntries.get(i).getDocId();
+                documents.stream().filter(d -> d.getId().equals(docId)).findFirst().ifPresent(result::add);
             }
 
             log.info("最终返回 {} 个相关文档", result.size());
@@ -300,27 +380,57 @@ public class DocumentService {
         }
     }
 
-    private static class ChunkScore {
-        private Document document;
-        private double score;
-        private String vectorId;
+    private static class VectorRankEntry {
+        private Long docId;
+        private double similarity;
 
-        public ChunkScore(Document document, double score, String vectorId) {
-            this.document = document;
-            this.score = score;
-            this.vectorId = vectorId;
+        public VectorRankEntry(Long docId, double similarity) {
+            this.docId = docId;
+            this.similarity = similarity;
         }
 
-        public Document getDocument() {
-            return document;
+        public Long getDocId() {
+            return docId;
         }
 
-        public double getScore() {
-            return score;
+        public double getSimilarity() {
+            return similarity;
+        }
+    }
+
+    private static class BM25RankEntry {
+        private Long docId;
+        private double bm25Score;
+
+        public BM25RankEntry(Long docId, double bm25Score) {
+            this.docId = docId;
+            this.bm25Score = bm25Score;
         }
 
-        public String getVectorId() {
-            return vectorId;
+        public Long getDocId() {
+            return docId;
+        }
+
+        public double getBm25Score() {
+            return bm25Score;
+        }
+    }
+
+    private static class RRFEntry {
+        private Long docId;
+        private double rrfScore;
+
+        public RRFEntry(Long docId, double rrfScore) {
+            this.docId = docId;
+            this.rrfScore = rrfScore;
+        }
+
+        public Long getDocId() {
+            return docId;
+        }
+
+        public double getRrfScore() {
+            return rrfScore;
         }
     }
 

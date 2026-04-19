@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,19 +22,18 @@ public class DocumentController {
     private DocumentService documentService;
 
     @PostMapping(value = "/upload", consumes = "multipart/form-data")
-    @Operation(summary = "上传文档", description = "点击'Choose File'按钮选择文件上传，支持PDF、Markdown、TXT格式")
+    @Operation(summary = "上传文档", description = "点击'Choose File'按钮选择文件上传，支持PDF、Markdown、TXT格式（仅管理员）")
     public Map<String, Object> uploadDocument(
             @RequestParam("file") @Parameter(description = "选择要上传的文件", required = true) MultipartFile file,
             @RequestParam(value = "title", required = false) @Parameter(description = "文档标题（可选，默认为文件名）") String title,
             @RequestParam(value = "type", required = false) @Parameter(description = "文档类型: pdf, markdown, txt（可选，自动识别）") String type,
-            @RequestParam(value = "userId", defaultValue = "1") @Parameter(description = "用户ID") Long userId) {
+            HttpServletRequest request) {
+        Long userId = Long.parseLong(request.getAttribute("userId").toString());
         try {
-            // 如果未提供标题，使用文件名
             if (title == null || title.isEmpty()) {
                 title = file.getOriginalFilename();
             }
 
-            // 如果未提供类型，从文件扩展名自动识别
             if (type == null || type.isEmpty()) {
                 String filename = file.getOriginalFilename();
                 if (filename != null && filename.contains(".")) {
@@ -72,11 +72,19 @@ public class DocumentController {
     }
 
     @GetMapping("/list")
-    @Operation(summary = "获取文档列表", description = "获取指定用户的文档列表")
+    @Operation(summary = "获取文档列表", description = "获取文档列表")
     public Map<String, Object> getDocuments(
-            @RequestParam(value = "userId", defaultValue = "1") @Parameter(description = "用户ID") Long userId) {
+            @RequestParam(value = "userId", required = false) @Parameter(description = "用户ID（管理员专用）") Long userId,
+            HttpServletRequest request) {
         try {
-            List<Document> documents = documentService.getDocumentsByUserId(userId);
+            String role = (String) request.getAttribute("role");
+            Long currentUserId = Long.parseLong(request.getAttribute("userId").toString());
+
+            if ("admin".equals(role) && userId != null) {
+                currentUserId = userId;
+            }
+
+            List<Document> documents = documentService.getDocumentsByUserId(currentUserId);
             Map<String, Object> result = new HashMap<>();
             result.put("code", 200);
             result.put("message", "获取成功");

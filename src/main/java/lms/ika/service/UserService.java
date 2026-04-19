@@ -7,6 +7,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDateTime;
+
 @Service
 public class UserService {
     @Autowired
@@ -30,6 +32,23 @@ public class UserService {
 
     public User getById(Long id) {
         return userDao.selectById(id);
+    }
+
+    public User register(String username, String password, String role) {
+        User existingUser = findByUsername(username);
+        if (existingUser != null) {
+            throw new RuntimeException("用户名已存在");
+        }
+
+        User user = new User();
+        user.setUsername(username);
+        user.setPassword(passwordEncoder.encode(password));
+        user.setRole(role != null ? role : "student");
+        user.setStatus(1);
+        user.setCreateTime(LocalDateTime.now());
+        user.setUpdateTime(LocalDateTime.now());
+        userDao.insert(user);
+        return user;
     }
 
     public void save(User user) {

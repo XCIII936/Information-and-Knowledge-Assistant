@@ -10,6 +10,7 @@ import lms.ika.service.RAGService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,12 +27,13 @@ public class RAGController {
     private DocumentService documentService;
 
     @PostMapping("/chat")
-    @Operation(summary = "RAG增强问答", description = "基于检索文档的增强问答，返回回答和来源文档")
+    @Operation(summary = "RAG增强问答", description = "基于检索文档的增强问答，返回回答和来源文档，userId自动从登录Session获取")
     public Map<String, Object> chatWithRAG(
-            @Parameter(description = "请求参数: {model: 'qwen3-max', prompt: '问题', userId: 'user1'}") @RequestBody Map<String, Object> request) {
+            @Parameter(description = "请求参数: {model: 'qwen3-max', prompt: '问题'}，userId自动获取无需传入") @RequestBody Map<String, Object> request,
+            HttpServletRequest httpRequest) {
         String model = (String) request.getOrDefault("model", "qwen3-max");
         String prompt = (String) request.getOrDefault("prompt", "");
-        String userId = (String) request.getOrDefault("userId", "test-user");
+        String userId = httpRequest.getAttribute("userId").toString();
 
         try {
             Map<String, Object> result = ragService.generateAnswerWithSource(model, prompt, userId, llmService);
@@ -57,7 +59,7 @@ public class RAGController {
 
         try {
             List<Document> documents = documentService.searchRelevantDocuments(query, topK);
-            
+
             Map<String, Object> response = new HashMap<>();
             response.put("code", 200);
             response.put("message", "成功");

@@ -54,3 +54,30 @@ CREATE TABLE IF NOT EXISTS `document_metadata` (
   KEY `idx_doc_type` (`doc_type`),
   KEY `idx_subject` (`subject`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 检索评估测试用例表
+CREATE TABLE IF NOT EXISTS `evaluation_test_case` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `query` varchar(500) NOT NULL,
+  `expected_doc_ids` varchar(500) NOT NULL,
+  `description` varchar(200),
+  `create_time` datetime DEFAULT CURRENT_TIMESTAMP,
+  `update_time` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 检索评估结果表
+CREATE TABLE IF NOT EXISTS `evaluation_result` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `test_case_id` bigint(20) NOT NULL,
+  `query` varchar(500) NOT NULL,
+  `expected_doc_ids` varchar(500) NOT NULL,
+  `retrieved_doc_ids` varchar(500),
+  `hit` tinyint(1) DEFAULT 0,
+  `reciprocal_rank` decimal(10,4) DEFAULT 0,
+  `precision_at_k` decimal(10,4) DEFAULT 0,
+  `top_k` int(11) DEFAULT 3,
+  `evaluate_time` datetime DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_test_case_id` (`test_case_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

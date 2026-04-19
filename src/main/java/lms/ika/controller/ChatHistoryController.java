@@ -7,6 +7,7 @@ import lms.ika.service.RedisService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,12 +20,20 @@ public class ChatHistoryController {
     private RedisService redisService;
 
     @GetMapping("/list")
-    @Operation(summary = "获取聊天历史", description = "获取指定用户的聊天历史记录")
+    @Operation(summary = "获取聊天历史", description = "获取聊天历史记录，普通用户只能查自己的，管理员可按userId查询")
     public Map<String, Object> getChatHistory(
-            @RequestParam(value = "userId", defaultValue = "test-user") @Parameter(description = "用户ID") String userId,
-            @RequestParam(value = "limit", defaultValue = "50") @Parameter(description = "返回记录数量") int limit) {
+            @RequestParam(value = "userId", required = false) @Parameter(description = "用户ID（管理员专用）") String userId,
+            @RequestParam(value = "limit", defaultValue = "50") @Parameter(description = "返回记录数量") int limit,
+            HttpServletRequest request) {
         try {
-            List<Object> history = redisService.getChatHistory(userId, limit);
+            String role = (String) request.getAttribute("role");
+            String currentUserId = request.getAttribute("userId").toString();
+
+            if ("admin".equals(role) && userId != null) {
+                currentUserId = userId;
+            }
+
+            List<Object> history = redisService.getChatHistory(currentUserId, limit);
             Map<String, Object> result = new HashMap<>();
             result.put("code", 200);
             result.put("message", "获取成功");
@@ -39,11 +48,19 @@ public class ChatHistoryController {
     }
 
     @DeleteMapping("/clear")
-    @Operation(summary = "清除聊天历史", description = "清除指定用户的聊天历史")
+    @Operation(summary = "清除聊天历史", description = "清除聊天历史，普通用户只能清除自己的，管理员可按userId清除")
     public Map<String, Object> clearChatHistory(
-            @RequestParam(value = "userId", defaultValue = "test-user") @Parameter(description = "用户ID") String userId) {
+            @RequestParam(value = "userId", required = false) @Parameter(description = "用户ID（管理员专用）") String userId,
+            HttpServletRequest request) {
         try {
-            redisService.clearChatHistory(userId);
+            String role = (String) request.getAttribute("role");
+            String currentUserId = request.getAttribute("userId").toString();
+
+            if ("admin".equals(role) && userId != null) {
+                currentUserId = userId;
+            }
+
+            redisService.clearChatHistory(currentUserId);
             Map<String, Object> result = new HashMap<>();
             result.put("code", 200);
             result.put("message", "清除成功");

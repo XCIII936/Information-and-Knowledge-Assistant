@@ -1,58 +1,22 @@
 package lms.ika.utils;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.*;
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestTemplate;
-
-import java.util.*;
 
 @Component
 public class VectorUtils {
-    @Value("${dashscope.api-key}")
-    private String apiKey;
-
-    @Value("${dashscope.base-url}")
-    private String baseUrl;
-
-    private final RestTemplate restTemplate = new RestTemplate();
-    private final ObjectMapper objectMapper = new ObjectMapper();
-
-    private static final String EMBEDDING_MODEL = "text-embedding-v3";
-    private static final int VECTOR_DIMENSION = 1024;
+    @Autowired
+    private EmbeddingModel embeddingModel;
 
     public double[] generateEmbedding(String text) {
-        String url = baseUrl + "/embeddings";
-
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.set("Authorization", "Bearer " + apiKey);
-
-        Map<String, Object> requestBody = new HashMap<>();
-        requestBody.put("model", EMBEDDING_MODEL);
-        requestBody.put("input", Collections.singletonList(text));
-        requestBody.put("dimensions", VECTOR_DIMENSION);
-
-        HttpEntity<Map<String, Object>> entity = new HttpEntity<>(requestBody, headers);
-
         try {
-            ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
-
-            if (response.getStatusCode() == HttpStatus.OK) {
-                JsonNode jsonNode = objectMapper.readTree(response.getBody());
-                JsonNode data = jsonNode.get("data");
-                if (data != null && data.isArray() && data.size() > 0) {
-                    JsonNode embedding = data.get(0).get("embedding");
-                    double[] vector = new double[embedding.size()];
-                    for (int i = 0; i < embedding.size(); i++) {
-                        vector[i] = embedding.get(i).asDouble();
-                    }
-                    return vector;
-                }
+            float[] embedding = embeddingModel.embed(text);
+            double[] vector = new double[embedding.length];
+            for (int i = 0; i < embedding.length; i++) {
+                vector[i] = embedding[i];
             }
-            throw new RuntimeException("生成向量失败，响应码: " + response.getStatusCode());
+            return vector;
         } catch (Exception e) {
             throw new RuntimeException("生成向量异常: " + e.getMessage());
         }

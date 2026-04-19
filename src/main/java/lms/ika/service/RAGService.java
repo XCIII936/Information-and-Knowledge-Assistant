@@ -29,6 +29,8 @@ public class RAGService {
     private RedisService redisService;
     @Autowired
     private QueryClassifier queryClassifier;
+    @Autowired
+    private LLMService llmService;
 
     public Map<String, Object> generateAnswerWithSource(String model, String query, String userId,
             LLMService llmService) {
@@ -50,8 +52,8 @@ public class RAGService {
             switch (queryType) {
                 case STATISTICS:
                     log.info("使用统计类问题处理策略");
+                    sources = getRelevantMetadataAsSources(query);
                     answer = handleStatisticsQuery(query, chatHistory, model, llmService);
-                    sources = getAllMetadataAsSources();
                     break;
                 case SEARCH:
                     log.info("使用查询类问题处理策略");
@@ -103,10 +105,47 @@ public class RAGService {
             List<DocumentMetadata> allMetadata = documentMetadataDao.selectList(queryWrapper);
             log.info("获取到 {} 条文档元数据", allMetadata.size());
 
-            StringBuilder contextBuilder = new StringBuilder();
-            contextBuilder.append("以下是所有文档的元数据信息：\n\n");
+            List<DocumentMetadata> relevantMetadata = new ArrayList<>();
+            String queryLower = query.toLowerCase();
 
             for (DocumentMetadata metadata : allMetadata) {
+                boolean isRelevant = false;
+
+                if (metadata.getTitle() != null && queryLower.contains(metadata.getTitle().toLowerCase())) {
+                    isRelevant = true;
+                }
+                if (metadata.getSubject() != null && queryLower.contains(metadata.getSubject().toLowerCase())) {
+                    isRelevant = true;
+                }
+                if (metadata.getDocType() != null && queryLower.contains(metadata.getDocType().toLowerCase())) {
+                    isRelevant = true;
+                }
+                if (metadata.getKeywords() != null) {
+                    String[] keywords = metadata.getKeywords().split(",");
+                    for (String keyword : keywords) {
+                        if (queryLower.contains(keyword.trim().toLowerCase())) {
+                            isRelevant = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (isRelevant) {
+                    relevantMetadata.add(metadata);
+                }
+            }
+
+            if (relevantMetadata.isEmpty()) {
+                relevantMetadata = allMetadata;
+                log.info("未找到匹配的元数据，使用所有文档");
+            } else {
+                log.info("找到 {} 条相关元数据", relevantMetadata.size());
+            }
+
+            StringBuilder contextBuilder = new StringBuilder();
+            contextBuilder.append("以下是相关文档的元数据信息：\n\n");
+
+            for (DocumentMetadata metadata : relevantMetadata) {
                 contextBuilder.append("文档标题: ").append(metadata.getTitle()).append("\n");
                 contextBuilder.append("文档类型: ").append(metadata.getDocType()).append("\n");
                 contextBuilder.append("主题: ").append(metadata.getSubject()).append("\n");
@@ -116,14 +155,30 @@ public class RAGService {
                 contextBuilder.append("\n");
             }
 
-            List<Document> allDocuments = documentService.getAllProcessedDocuments();
-            log.info("获取到 {} 个已处理文档", allDocuments.size());
+            List<Long> relevantDocIds = relevantMetadata.stream()
+                    .map(DocumentMetadata::getDocumentId)
+                    .collect(Collectors.toList());
+
+            List<Document> relevantDocuments = new ArrayList<>();
+            for (Long docId : relevantDocIds) {
+                Document doc = documentService.getDocumentById(docId);
+                if (doc != null) {
+                    relevantDocuments.add(doc);
+                }
+            }
+
+            if (relevantDocuments.isEmpty()) {
+                relevantDocuments = documentService.getAllProcessedDocuments();
+                log.info("未找到相关文档，使用所有文档");
+            } else {
+                log.info("获取到 {} 个相关文档", relevantDocuments.size());
+            }
 
             StringBuilder fullContentBuilder = new StringBuilder();
             fullContentBuilder.append(contextBuilder);
-            fullContentBuilder.append("\n以下是所有文档的详细内容：\n\n");
+            fullContentBuilder.append("\n以下是相关文档的详细内容：\n\n");
 
-            for (Document doc : allDocuments) {
+            for (Document doc : relevantDocuments) {
                 fullContentBuilder.append("=== 文档: ").append(doc.getTitle()).append(" ===\n");
                 fullContentBuilder.append(doc.getContent()).append("\n\n");
             }
@@ -138,20 +193,66 @@ public class RAGService {
         }
     }
 
-    private List<Map<String, Object>> getAllMetadataAsSources() {
+    private List<Map<String, Object>> getRelevantMetadataAsSources(String query) {
         List<Map<String, Object>> sources = new ArrayList<>();
         try {
             QueryWrapper<DocumentMetadata> queryWrapper = new QueryWrapper<>();
             List<DocumentMetadata> allMetadata = documentMetadataDao.selectList(queryWrapper);
 
-            for (DocumentMetadata metadata : allMetadata) {
-                Map<String, Object> source = new java.util.HashMap<>();
-                source.put("id", metadata.getDocumentId());
-                source.put("title", metadata.getTitle());
-                source.put("docType", metadata.getDocType());
-                source.put("subject", metadata.getSubject());
-                source.put("recordCount", metadata.getRecordCount());
-                sources.add(source);
+            if (allMetadata.isEmpty()) {
+                return sources;
+            }
+
+            StringBuilder metadataList = new StringBuilder();
+            for (int i = 0; i < allMetadata.size(); i++) {
+                DocumentMetadata m = allMetadata.get(i);
+                metadataList.append(String.format("%d. 标题:%s, 类型:%s, 主题:%s, 关键词:%s, 摘要:%s\n",
+                        i + 1,
+                        m.getTitle(),
+                        m.getDocType(),
+                        m.getSubject(),
+                        m.getKeywords(),
+                        m.getSummary()));
+            }
+
+            String filterPrompt = String.format(
+                    "请根据用户问题，从以下文档列表中选择最相关的文档ID（只返回数字列表，用逗号分隔，不要其他内容）：\n\n%s\n用户问题：%s",
+                    metadataList.toString(), query);
+
+            String filterResult = llmService.generateResponse("qwen3-max", filterPrompt, new ArrayList<>());
+            log.info("文档过滤结果: {}", filterResult);
+
+            filterResult = filterResult.replaceAll("[^0-9,]", "").trim();
+            String[] selectedIds = filterResult.split(",");
+
+            for (String idStr : selectedIds) {
+                try {
+                    int index = Integer.parseInt(idStr.trim()) - 1;
+                    if (index >= 0 && index < allMetadata.size()) {
+                        DocumentMetadata metadata = allMetadata.get(index);
+                        Map<String, Object> source = new java.util.HashMap<>();
+                        source.put("id", metadata.getDocumentId());
+                        source.put("title", metadata.getTitle());
+                        source.put("docType", metadata.getDocType());
+                        source.put("subject", metadata.getSubject());
+                        source.put("recordCount", metadata.getRecordCount());
+                        sources.add(source);
+                    }
+                } catch (NumberFormatException e) {
+                    log.warn("解析文档ID失败: {}", idStr);
+                }
+            }
+
+            if (sources.isEmpty()) {
+                for (DocumentMetadata metadata : allMetadata) {
+                    Map<String, Object> source = new java.util.HashMap<>();
+                    source.put("id", metadata.getDocumentId());
+                    source.put("title", metadata.getTitle());
+                    source.put("docType", metadata.getDocType());
+                    source.put("subject", metadata.getSubject());
+                    source.put("recordCount", metadata.getRecordCount());
+                    sources.add(source);
+                }
             }
         } catch (Exception e) {
             log.error("获取元数据失败", e);

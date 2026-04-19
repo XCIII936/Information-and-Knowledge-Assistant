@@ -17,12 +17,14 @@ public class SecurityConfig {
         http
             .csrf(AbstractHttpConfigurer::disable)
             .authorizeHttpRequests(authorize -> authorize
-                // 开发阶段允许所有请求直接访问，方便Swagger测试
+                .requestMatchers("/api/auth/**", "/swagger-ui/**", "/v3/api-docs/**", "/swagger-ui.html").permitAll()
                 .anyRequest().permitAll()
             )
             .formLogin(form -> form.disable())
             .logout(logout -> logout.disable())
-            .sessionManagement(session -> session.disable());
+            .sessionManagement(session -> session
+                .disable()
+            );
 
         return http.build();
     }
